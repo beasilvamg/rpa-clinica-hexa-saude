@@ -1,6 +1,7 @@
 .env
 *.json
 .rpahexa
-__pycache__/
-*db
 *.db
+__pycache__
+*.pyc
+*.pyd

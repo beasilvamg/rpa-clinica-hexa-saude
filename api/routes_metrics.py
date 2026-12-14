@@ -3,6 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from api.schemas import MetricasResponse
+from api.scheduler import obter_proxima_execucao
 from database.connection import get_db
 from database.models import Execucao
 
@@ -47,7 +48,7 @@ def consultar_metricas(db: Session = Depends(get_db)) -> MetricasResponse:
         TaxaSucesso=taxa_sucesso,
         DuracaoMedia=duracao_media,
         UltimaExecucao=ultima_execucao,
-        ProximaExecucaoAgendada=None, #APScheduler quando instalado
+        ProximaExecucaoAgendada=obter_proxima_execucao(),
     )
 
 

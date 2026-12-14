@@ -4,6 +4,7 @@ import json as js
 with open("tests/patients.json", "r", encoding="utf-8") as arquivo:
     dados = js.load(arquivo)
 
+
 # Exibir um resumo da listagem
 print("\n===== LISTAGEM DE PACIENTES =====")
 
@@ -19,6 +20,6 @@ for paciente in dados["Itens"]:
         print(f"Paciente: {paciente['Paciente']}")
         print(f"Data: {paciente['Data']}")
         print(f"Horário: {paciente['Hora']}")
-        print(f"Médico: {paciente['Medico']}")
-        print(f"CRM: {paciente['CrmMedico']}")
-        print(f"Consulta: {paciente['TipoConsulta']}")
+        print(f"Tipo Médico: {(paciente['Medico'])}")
+        print(f"Tipo CRM: {(paciente['CrmMedico'])}")
+        print(f"Consulta: {(paciente['TipoConsulta'])}")

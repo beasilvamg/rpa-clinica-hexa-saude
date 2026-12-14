@@ -3,3 +3,4 @@
 .rpahexa
 __pycache__/
 *db
+*.db

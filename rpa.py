@@ -1,6 +1,6 @@
 import logging
 import os
-import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping
@@ -12,9 +12,13 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-
+from integrations.hexa_api import lista_pacientes, remover_paciente
 
 logger = logging.getLogger(__name__)
+
+
+class RemocaoPendenteError(RuntimeError):
+    """Indica que o agendamento foi confirmado, mas a fila não foi removida."""
 
 
 @dataclass(frozen=True)
@@ -74,19 +78,26 @@ def _obter_configuracao() -> tuple[str, str, bool]:
 
 
 def carregar_fila() -> list[dict[str, Any]]:
-    """Carrega os itens pendentes do arquivo configurado em RPA_QUEUE_FILE."""
-    load_dotenv()
-    caminho = os.getenv("RPA_QUEUE_FILE", os.path.join("tests", "patients.json"))
+    """Carrega da API Hexa os pacientes que ainda estão pendentes."""
+    resposta = lista_pacientes()
 
-    with open(caminho, "r", encoding="utf-8") as arquivo:
-        fila = json.load(arquivo)
+    if isinstance(resposta, Mapping) and resposta.get("Mensagem"):
+        raise RuntimeError(str(resposta["Mensagem"]))
+    if not isinstance(resposta, Mapping):
+        raise RuntimeError("A API da Hexa não retornou um objeto válido.")
 
-    itens = fila.get("Itens", [])
-    pendentes = [
-        dict(item)
-        for item in itens
-        if not item.get("Removido", False)
-    ]
+    itens = resposta.get("Itens")
+    if not isinstance(itens, list):
+        raise RuntimeError("A API da Hexa não retornou uma lista de pacientes válida.")
+
+    pendentes = []
+    for indice, item in enumerate(itens):
+        if not isinstance(item, Mapping):
+            raise RuntimeError(
+                f"O item {indice} retornado pela API da Hexa não é um objeto válido."
+            )
+        if not item.get("Removido", False):
+            pendentes.append(dict(item))
     return pendentes
 
 
@@ -112,6 +123,70 @@ def aguardarPagina(navegador, tempo: int = 30) -> None:
     )
 
 
+def _clicar_elemento_pronto(navegador, localizador, tempo: int = 30):
+    """Aguarda o alvo estar visível, habilitado e sem sobreposição antes do clique."""
+    elemento = WebDriverWait(navegador, tempo).until(
+        EC.element_to_be_clickable(localizador)
+    )
+    navegador.execute_script(
+        "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
+        elemento,
+    )
+    WebDriverWait(navegador, tempo).until(
+        lambda driver: driver.execute_script(
+            """
+            const alvo = arguments[0];
+            const retangulo = alvo.getBoundingClientRect();
+            const topo = document.elementFromPoint(
+                retangulo.left + retangulo.width / 2,
+                retangulo.top + retangulo.height / 2
+            );
+            return topo === alvo || alvo.contains(topo);
+            """,
+            elemento,
+        )
+    )
+    elemento.click()
+    return elemento
+
+
+def _preencher_campo(navegador, localizador, valor, tempo: int = 30):
+    """Preenche um campo e espera o valor aparecer no DOM antes de prosseguir."""
+    elemento = WebDriverWait(navegador, tempo).until(
+        EC.element_to_be_clickable(localizador)
+    )
+    valor_esperado = str(valor)
+    if elemento.get_attribute("value"):
+        elemento.clear()
+    elemento.send_keys(valor_esperado)
+    WebDriverWait(navegador, tempo).until(
+        lambda driver: _valor_campo_corresponde(
+            localizador,
+            driver.find_element(*localizador).get_attribute("value"),
+            valor_esperado,
+        )
+    )
+    return elemento
+
+
+def _valor_campo_corresponde(localizador, valor_atual, valor_esperado) -> bool:
+    atual = (valor_atual or "").strip()
+    esperado = str(valor_esperado).strip()
+    if atual == esperado:
+        return True
+
+    if localizador == (By.ID, "data"):
+        formatos = ("%Y-%m-%d", "%d/%m/%Y", "%d%m%Y")
+        for formato in formatos:
+            try:
+                data_atual = datetime.strptime(atual, formato).date()
+                data_esperada = datetime.strptime(esperado, "%d/%m/%Y").date()
+                return data_atual == data_esperada
+            except ValueError:
+                continue
+    return False
+
+
 def acessarPlataforma(url: str, headless: bool = False):
     """Abre a plataforma e fecha o navegador se a navegação falhar."""
     navegador = wd.Chrome(options=_criar_opcoes_navegador(headless))
@@ -129,68 +204,50 @@ def acessarPlataforma(url: str, headless: bool = False):
 
 def agendarConsulta(navegador) -> None:
     """Abre o fluxo de agendamento pela landing page."""
-    botao_agendar = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable((By.ID, "btn-agendar-consulta"))
-    )
-    botao_agendar.click()
+    _clicar_elemento_pronto(navegador, (By.ID, "btn-agendar-consulta"))
     aguardarPagina(navegador)
 
 
 def acessarAgendamento(navegador, protocolo: str) -> None:
     """Valida o protocolo e aguarda o formulário de agendamento."""
-    campo_protocolo = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable((By.ID, "input-protocolo"))
-    )
-    campo_protocolo.send_keys(protocolo)
-
-    botao_validar = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable((By.ID, "btn-validar-protocolo"))
-    )
-    botao_validar.click()
+    _preencher_campo(navegador, (By.ID, "input-protocolo"), protocolo)
+    _clicar_elemento_pronto(navegador, (By.ID, "btn-validar-protocolo"))
     aguardarPagina(navegador)
 
 
 def dadosPaciente(navegador, dados: DadosAgendamento) -> None:
     """Preenche o formulário com os valores recebidos para um item da fila."""
-    campo_paciente = WebDriverWait(navegador, 30).until(
-        EC.presence_of_element_located((By.ID, "paciente"))
-    )
-    campo_paciente.send_keys(dados.Paciente)
-
+    _preencher_campo(navegador, (By.ID, "paciente"), dados.Paciente)
     data_formatada = datetime.strptime(dados.Data, "%Y-%m-%d").strftime("%d/%m/%Y")
-    navegador.find_element(By.ID, "data").send_keys(data_formatada)
-    navegador.find_element(By.ID, "hora").send_keys(dados.Hora)
+    _preencher_campo(navegador, (By.ID, "data"), data_formatada)
+    _preencher_campo(navegador, (By.ID, "hora"), dados.Hora)
 
-    campo_medico = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable((By.ID, "medico"))
+    localizador_medico = (
+        By.CSS_SELECTOR,
+        f'#lista-medico li[data-valor="{dados.CrmMedico}"]',
     )
-    campo_medico.send_keys(dados.CrmMedico)
+    _preencher_campo(navegador, (By.ID, "medico"), dados.CrmMedico)
+    WebDriverWait(navegador, 30).until(
+        EC.visibility_of_element_located(localizador_medico)
+    )
+    _clicar_elemento_pronto(navegador, localizador_medico)
+    WebDriverWait(navegador, 30).until(
+        EC.invisibility_of_element_located(localizador_medico)
+    )
 
-    opcao_medico = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable(
-            (
-                By.CSS_SELECTOR,
-                f'#lista-medico li[data-valor="{dados.CrmMedico}"]',
-            )
-        )
+    localizador_tipo = (
+        By.XPATH,
+        "//ul[@id='lista-tipo-consulta']/li[@role='option']"
+        f"[normalize-space(.)={_xpath_literal(dados.TipoConsulta)}]",
     )
-    opcao_medico.click()
-
-    campo_tipo_consulta = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable((By.ID, "tipo-consulta"))
+    _preencher_campo(navegador, (By.ID, "tipo-consulta"), dados.TipoConsulta)
+    WebDriverWait(navegador, 30).until(
+        EC.visibility_of_element_located(localizador_tipo)
     )
-    campo_tipo_consulta.send_keys(dados.TipoConsulta)
-
-    opcao_tipo_consulta = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable(
-            (
-                By.XPATH,
-                "//ul[@id='lista-tipo-consulta']/li[@role='option']"
-                f"[normalize-space(.)={_xpath_literal(dados.TipoConsulta)}]",
-            )
-        )
+    _clicar_elemento_pronto(navegador, localizador_tipo)
+    WebDriverWait(navegador, 30).until(
+        EC.invisibility_of_element_located(localizador_tipo)
     )
-    opcao_tipo_consulta.click()
 
 
 def _xpath_literal(valor: str) -> str:
@@ -206,10 +263,7 @@ def _xpath_literal(valor: str) -> str:
 
 def confirmarConsulta(navegador) -> None:
     """Abre o resumo do agendamento para conferir os dados antes de confirmar."""
-    botao_agendar = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable((By.ID, "btn-agendar"))
-    )
-    botao_agendar.click()
+    _clicar_elemento_pronto(navegador, (By.ID, "btn-agendar"))
 
 
 def validarDadosPacientes(navegador, dados: DadosAgendamento) -> bool:
@@ -248,12 +302,91 @@ def validarDadosPacientes(navegador, dados: DadosAgendamento) -> bool:
     return all(resultados.values())
 
 
-def pacienteAgendado(navegador) -> None:
+def pacienteAgendado(navegador, dados: DadosAgendamento):
     """Clica na confirmação final exibida pela tela de revisão."""
-    botao_confirmar = WebDriverWait(navegador, 30).until(
-        EC.element_to_be_clickable((By.ID, "btn-confirmar"))
-    )
-    botao_confirmar.click()
+    contador_inicial = _ler_contador_agendamentos(navegador)
+    ids_iniciais = {
+        linha.get_attribute("data-id")
+        for linha in navegador.find_elements(
+            By.CSS_SELECTOR,
+            "#tabela-agendamentos tbody tr",
+        )
+        if linha.get_attribute("data-id")
+    }
+    _clicar_elemento_pronto(navegador, (By.ID, "btn-confirmar"))
+
+    try:
+        linha = WebDriverWait(navegador, 30).until(
+            lambda driver: _verificar_resultado_confirmacao(
+                driver, contador_inicial, ids_iniciais
+            )
+        )
+    except TimeoutException as erro:
+        raise TimeoutError(
+            "Tempo limite aguardando a confirmacao do agendamento na tabela."
+        ) from erro
+
+    if isinstance(linha, str):
+        raise RuntimeError(f"A plataforma rejeitou o agendamento: {linha}")
+    _validar_agendamento_na_tabela(linha, dados)
+    return linha
+
+
+def _ler_contador_agendamentos(navegador) -> int:
+    texto = navegador.find_element(By.CSS_SELECTOR, "#total-agendamentos").text
+    numeros = re.sub(r"\D", "", texto)
+    if not numeros:
+        raise ValueError(f"Contador de agendamentos invalido: {texto!r}.")
+    return int(numeros)
+
+
+def _verificar_resultado_confirmacao(navegador, contador_inicial, ids_iniciais):
+    for erro in navegador.find_elements(By.CSS_SELECTOR, "#erro-agendamento"):
+        mensagem = erro.text.strip()
+        if erro.is_displayed() and mensagem:
+            return mensagem
+
+    linhas_novas = []
+    for linha in navegador.find_elements(By.CSS_SELECTOR, "#tabela-agendamentos tbody tr"):
+        identificador = linha.get_attribute("data-id")
+        if identificador and identificador not in ids_iniciais:
+            linhas_novas.append(linha)
+    if len(linhas_novas) > 1:
+        raise ValueError("A confirmacao criou mais de um registro novo na tabela.")
+
+    contador_atual = _ler_contador_agendamentos(navegador)
+    if contador_atual > contador_inicial + 1:
+        raise ValueError("O contador aumentou mais de uma unidade apos a confirmacao.")
+
+    if len(linhas_novas) == 1:
+        if contador_atual == contador_inicial + 1:
+            return linhas_novas[0]
+    return False
+
+
+def _validar_agendamento_na_tabela(linha, dados: DadosAgendamento) -> None:
+    coluna_paciente = linha.find_element(By.CSS_SELECTOR, "td:nth-child(2)")
+    tipo_consulta = coluna_paciente.find_element(By.CSS_SELECTOR, "small").text
+    paciente = coluna_paciente.text.replace(tipo_consulta, "", 1).strip()
+
+    coluna_data_medico = linha.find_element(By.CSS_SELECTOR, "td:nth-child(3)")
+    medico = coluna_data_medico.find_element(By.CSS_SELECTOR, "small").text.strip()
+    data_hora = " ".join(coluna_data_medico.text.replace(medico, "", 1).split())
+    data_formatada = datetime.strptime(dados.Data, "%Y-%m-%d").strftime("%d/%m/%Y")
+    campos_validos = {
+        "Paciente": " ".join(paciente.split()) == " ".join(dados.Paciente.split()),
+        "Tipo de consulta": tipo_consulta.strip() == dados.TipoConsulta.strip(),
+        "Data": data_formatada in data_hora,
+        "Hora": dados.Hora.strip() in data_hora,
+        "Medico": " ".join(medico.split()) == " ".join(dados.Medico.split()),
+    }
+    divergentes = [campo for campo, valido in campos_validos.items() if not valido]
+    if divergentes:
+        raise ValueError(
+            "Os dados do novo agendamento divergem nos campos: "
+            + ", ".join(divergentes)
+            + "."
+        )
 
 
 def executar_agendamento(item: Mapping[str, Any]) -> None:
@@ -262,22 +395,66 @@ def executar_agendamento(item: Mapping[str, Any]) -> None:
     url, protocolo, headless = _obter_configuracao()
     navegador = acessarPlataforma(url, headless)
 
+    etapa_atual = "abrir o fluxo de agendamento"
     try:
         agendarConsulta(navegador)
+        etapa_atual = "validar o protocolo"
         acessarAgendamento(navegador, protocolo)
+        etapa_atual = "preencher os dados do paciente"
         dadosPaciente(navegador, dados)
+        etapa_atual = "abrir o resumo do agendamento"
         confirmarConsulta(navegador)
 
+        etapa_atual = "validar os dados do resumo"
         if not validarDadosPacientes(navegador, dados):
             raise ValueError(
                 f"Os dados exibidos não correspondem à ordem {dados.Ordem}."
             )
 
-        pacienteAgendado(navegador)
+        etapa_atual = "confirmar o agendamento na tabela"
+        linha_confirmada = pacienteAgendado(navegador, dados)
+        etapa_atual = "remover o paciente da fila da Hexa"
+        try:
+            resposta_remocao = remover_paciente(dados.Ordem)
+        except Exception as erro:
+            raise RemocaoPendenteError(
+                f"Falha ao solicitar remoção da ordem {dados.Ordem}: {erro}"
+            ) from erro
+        if isinstance(resposta_remocao, Mapping) and resposta_remocao.get("JaRemovido"):
+            logger.info(
+                "A ordem %s já estava removida da fila da Hexa.",
+                dados.Ordem,
+            )
+        elif (
+            not isinstance(resposta_remocao, Mapping)
+            or resposta_remocao.get("Ordem") != dados.Ordem
+            or resposta_remocao.get("Removido") is not True
+        ):
+            mensagem = (
+                resposta_remocao.get("Mensagem")
+                if isinstance(resposta_remocao, Mapping)
+                else None
+            )
+            raise RemocaoPendenteError(
+                mensagem
+                or f"A API Hexa não confirmou a remoção da ordem {dados.Ordem}."
+            )
+        else:
+            logger.info("Ordem %s removida da fila da Hexa.", dados.Ordem)
+
         logger.info(
-            "Confirmação enviada para a ordem %s; o resultado final da tela "
-            "ainda precisa ser verificado antes de remover o item da fila.",
+            "Agendamento da ordem %s confirmado na tabela com ID %s.",
+            dados.Ordem,
+            linha_confirmada.get_attribute("data-id"),
+        )
+    except RemocaoPendenteError:
+        raise
+    except Exception as erro:
+        logger.exception(
+            "Falha na etapa '%s' do processamento da ordem %s.",
+            etapa_atual,
             dados.Ordem,
         )
+        raise RuntimeError(f"Falha na etapa '{etapa_atual}': {erro}") from erro
     finally:
         navegador.quit()

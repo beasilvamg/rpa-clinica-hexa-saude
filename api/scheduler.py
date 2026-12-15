@@ -1,17 +1,25 @@
+import logging
 import os
 from datetime import datetime
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 
-from api.routes_executions import processar_execucao
 from rpa import carregar_fila
 from database.connection import SessionLocal
 from database.models import Execucao, ExecucaoItem
+from services.execution_state import (
+    converter_reserva_em_execucao,
+    finalizar_execucao,
+    liberar_reserva_execucao,
+    reservar_execucao,
+)
+from services.rpa_service import filtrar_fila_com_remocao_pendente, processar_execucao
 
 
 scheduler = BackgroundScheduler()
 proxima_execucao = None
+logger = logging.getLogger(__name__)
 
 
 def programar_execucao():
@@ -22,13 +30,21 @@ def programar_execucao():
 
     intervalo = os.getenv("RPA_SCHEDULE_INTERVAL_HOURS")
     cron = os.getenv("RPA_SCHEDULE_CRON")
-    if not intervalo and not cron:
-        return
+    if not intervalo:
+        intervalo = "0.5"
 
     def executar_agendada():
-        db = SessionLocal()
+        reserva = reservar_execucao()
+        if reserva is None:
+            logger.warning("Execução agendada ignorada: o robô já está ocupado.")
+            return
+
+        db = None
+        id_execucao = None
+        reserva_convertida = False
         try:
-            fila = carregar_fila()
+            db = SessionLocal()
+            fila = filtrar_fila_com_remocao_pendente(db, carregar_fila())
             if not fila:
                 return
             inicio = datetime.now().replace(microsecond=0)
@@ -53,9 +69,24 @@ def programar_execucao():
                     )
                 )
             db.commit()
-            processar_execucao(execucao.IDExecucao, fila)
+            id_execucao = execucao.IDExecucao
+            converter_reserva_em_execucao(reserva, id_execucao)
+            reserva_convertida = True
+            processar_execucao(id_execucao, fila)
+        except Exception:
+            if db is not None:
+                db.rollback()
+            logger.exception("Falha ao executar o job agendado do RPA.")
+            raise
         finally:
-            db.close()
+            try:
+                if db is not None:
+                    db.close()
+            finally:
+                if reserva_convertida and id_execucao is not None:
+                    finalizar_execucao(id_execucao)
+                else:
+                    liberar_reserva_execucao(reserva)
 
     if cron:
         scheduler.add_job(executar_agendada, "cron", **_parse_cron(cron), id="rpa")

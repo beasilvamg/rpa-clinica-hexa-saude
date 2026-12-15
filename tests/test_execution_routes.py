@@ -37,7 +37,13 @@ class ExecutionRouteTests(unittest.TestCase):
         self.session.add_all([older, newer])
         self.session.commit()
 
-        result = listar_execucoes(self.session)
+        result = listar_execucoes(
+            self.session,
+            limite=50,
+            deslocamento=0,
+            status=None,
+            origem=None,
+        )
 
         self.assertEqual(
             [execution.IDExecucao for execution in result],
